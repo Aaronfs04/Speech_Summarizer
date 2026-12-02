@@ -1,6 +1,8 @@
 create table if not exists public.recordings (
   id uuid primary key default gen_random_uuid(),
   title text not null,
+  started_at timestamptz,
+  ended_at timestamptz,
   language text,
   duration_seconds double precision,
   transcript_text text not null,

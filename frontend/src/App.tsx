@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
 
-const API_BASE = 'http://127.0.0.1:8000'
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || 'http://127.0.0.1:8000'
 
 interface KeyConcept {
   concept: string
@@ -11,6 +11,8 @@ interface KeyConcept {
 interface RecordingResult {
   id: string | null
   title: string
+  started_at?: string | null
+  ended_at?: string | null
   language?: string
   duration_seconds?: number
   transcript_text: string
@@ -20,6 +22,13 @@ interface RecordingResult {
   key_concepts: KeyConcept[]
   db_saved?: boolean
   created_at?: string
+}
+
+interface LastAudioPayload {
+  blob: Blob
+  filename: string
+  startedAt?: string
+  endedAt?: string
 }
 
 interface SpeechRecognitionAlternative {
@@ -57,8 +66,35 @@ function getSpeechRecognition(): SpeechRecognitionCtor | null {
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null
 }
 
+function formatDuration(sec: number): string {
+  const h = Math.floor(sec / 3600)
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0')
+  const s = String(sec % 60).padStart(2, '0')
+  return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`
+}
+
+function formatDateOnly(iso?: string | null): string {
+  if (!iso) return '-'
+  return new Date(iso).toLocaleDateString('id-ID', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })
+}
+
+function formatTimeRange(startedAt?: string | null, endedAt?: string | null): string {
+  const startStr = startedAt ? new Date(startedAt).toLocaleTimeString('id-ID') : '-'
+  const endStr = endedAt ? new Date(endedAt).toLocaleTimeString('id-ID') : '-'
+  return `${startStr} – ${endStr}`
+}
+
 export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    localStorage.getItem('theme') === 'dark' ? 'dark' : 'light'
+  )
   const [isRecording, setIsRecording] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
   const [audioSource, setAudioSource] = useState<'mic' | 'system_mic' | 'system'>('mic')
   const [liveLang, setLiveLang] = useState<'id-ID' | 'en-US'>('id-ID')
   const [liveFinal, setLiveFinal] = useState('')
@@ -66,10 +102,13 @@ export default function App() {
   const [liveSupported, setLiveSupported] = useState(true)
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
-  const [lastAudio, setLastAudio] = useState<{ blob: Blob; filename: string } | null>(null)
+  const [lastAudio, setLastAudio] = useState<LastAudioPayload | null>(null)
   const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<RecordingResult | null>(null)
+  const [meetingTitle, setMeetingTitle] = useState('')
   const [history, setHistory] = useState<RecordingResult[]>([])
   const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking')
   const [dbReady, setDbReady] = useState(false)
@@ -78,15 +117,44 @@ export default function App() {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null)
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null)
   const isRecordingRef = useRef(false)
+  const startedAtRef = useRef<string>('')
   const chunksRef = useRef<Blob[]>([])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    localStorage.setItem('theme', theme)
+  }, [theme])
+
+  useEffect(() => {
+    if (!isRecording) {
+      document.title = 'Speech Summarizer — Notulen Otomatis'
+      return
+    }
+    const startedMs = Date.now()
+    const timer = window.setInterval(() => {
+      const sec = Math.floor((Date.now() - startedMs) / 1000)
+      setElapsedSec(sec)
+      document.title = `REC ${formatDuration(sec)} — Speech Summarizer`
+    }, 1000)
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('beforeunload', onBeforeUnload)
+      document.title = 'Speech Summarizer — Notulen Otomatis'
+    }
+  }, [isRecording])
 
   const loadHistory = async () => {
     try {
       const res = await fetch(`${API_BASE}/recordings`)
       if (res.ok) setHistory(await res.json())
     } catch {
-      // Backend belum nyala saat halaman pertama dibuka
+      // Backend belum aktif saat halaman pertama dibuka
     }
   }
 
@@ -114,29 +182,43 @@ export default function App() {
     }
   }, [])
 
-  const sendAudioToBackend = async (blob: Blob, filename: string) => {
-    setLastAudio({ blob, filename })
+  const downloadBackup = () => {
+    if (!lastAudio) return
+    const url = URL.createObjectURL(lastAudio.blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = lastAudio.filename
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const sendAudioToBackend = async (payload: LastAudioPayload) => {
+    setLastAudio(payload)
     setLoading(true)
     setError('')
     setExpanded({})
     try {
       const formData = new FormData()
-      formData.append('file', blob, filename)
+      formData.append('file', payload.blob, payload.filename)
+      if (payload.startedAt) formData.append('started_at', payload.startedAt)
+      if (payload.endedAt) formData.append('ended_at', payload.endedAt)
+
       const res = await fetch(`${API_BASE}/summarize`, {
         method: 'POST',
         body: formData,
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Gagal memproses audio.')
-      setResult(data as RecordingResult)
+      const draft = data as RecordingResult
+      setResult(draft)
+      setMeetingTitle(draft.title.replace(/\.[^.]+$/, ''))
       setLastAudio(null)
       setBackendStatus('online')
-      void loadHistory()
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       setError(
         msg === 'Failed to fetch'
-          ? 'Gagal terhubung ke FastAPI (port 8000). Pastikan server backend menyala, lalu klik Kirim Ulang.'
+          ? 'Tidak dapat terhubung ke server AI (port 8000). Pastikan backend aktif lalu klik Kirim Ulang.'
           : msg || 'Gagal memproses audio.'
       )
     } finally {
@@ -144,10 +226,53 @@ export default function App() {
     }
   }
 
+  const handleSaveRecording = async () => {
+    if (!result || result.db_saved) return
+    setSaving(true)
+    setError('')
+    try {
+      const res = await fetch(`${API_BASE}/recordings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: meetingTitle.trim() || result.title,
+          started_at: result.started_at,
+          ended_at: result.ended_at,
+          language: result.language,
+          duration_seconds: result.duration_seconds,
+          transcript_text: result.transcript_text,
+          summary: result.summary,
+          key_points: result.key_points,
+          keywords: result.keywords,
+          key_concepts: result.key_concepts,
+          expanded_points: expanded,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Gagal menyimpan notulen.')
+      setResult(data as RecordingResult)
+      setDbReady(true)
+      void loadHistory()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan notulen ke Supabase.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDiscardRecording = () => {
+    setResult(null)
+    setExpanded({})
+    setMeetingTitle('')
+    setError('')
+  }
+
   const stopRecording = () => {
     isRecordingRef.current = false
     setIsRecording(false)
     setLiveInterim('')
+    void wakeLockRef.current?.release()
+    wakeLockRef.current = null
     recognitionRef.current?.stop()
     recognitionRef.current = null
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -159,6 +284,7 @@ export default function App() {
     setError('')
     setLiveFinal('')
     setLiveInterim('')
+    setElapsedSec(0)
     chunksRef.current = []
 
     let displayStream: MediaStream | null = null
@@ -176,14 +302,20 @@ export default function App() {
         displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
         if (displayStream.getAudioTracks().length === 0) {
           cleanupStreams()
-          setError('Suara layar belum ikut dibagikan! Pilih Tab (Meet) atau Entire Screen (Zoom) lalu centang "Also share tab/system audio".')
+          setError('Audio layar belum dicentang. Pilih Tab (Meet) atau Entire Screen (Zoom) lalu aktifkan "Also share tab/system audio".')
           return
         }
         displayStream.getVideoTracks()[0]?.addEventListener('ended', stopRecording)
       }
 
       if (audioSource === 'mic' || audioSource === 'system_mic') {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
       }
 
       let recordStream: MediaStream
@@ -198,27 +330,42 @@ export default function App() {
         recordStream = micStream!
       }
 
-      const recorder = new MediaRecorder(recordStream)
+      startedAtRef.current = new Date().toISOString()
+      const recorder = new MediaRecorder(recordStream, { audioBitsPerSecond: 48000 })
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data)
       }
       recorder.onstop = () => {
+        const endedAt = new Date().toISOString()
         cleanupStreams()
         const audioBlob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' })
         if (audioBlob.size > 0) {
-          const timestamp = new Date().toLocaleTimeString('id-ID').replace(/[:.]/g, '-')
-          void sendAudioToBackend(audioBlob, `rekaman-${audioSource}-${timestamp}.webm`)
+          const defaultLabel = new Date(startedAtRef.current).toLocaleString('id-ID', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+          void sendAudioToBackend({
+            blob: audioBlob,
+            filename: `Notulen Rapat — ${defaultLabel}.webm`,
+            startedAt: startedAtRef.current,
+            endedAt,
+          })
         }
       }
 
-      recorder.start()
+      recorder.start(5000)
+      navigator.wakeLock?.request('screen').then((wl) => {
+        wakeLockRef.current = wl
+      }).catch(() => {})
       mediaRecorderRef.current = recorder
       isRecordingRef.current = true
       setIsRecording(true)
 
       if (audioSource === 'system') return
 
-      // shortcut: Web Speech API hanya mendengar mikrofon; suara peserta Zoom/Meet tetap terekam penuh untuk Whisper
       const Recognition = getSpeechRecognition()
       if (!Recognition) {
         setLiveSupported(false)
@@ -246,7 +393,7 @@ export default function App() {
           try {
             recognition.start()
           } catch {
-            // Abaikan bila sudah berjalan
+            // Abaikan bila masih aktif
           }
         }
       }
@@ -254,13 +401,17 @@ export default function App() {
       recognitionRef.current = recognition
     } catch {
       cleanupStreams()
-      setError('Rekaman dibatalkan atau izin layar/mikrofon ditolak.')
+      setError('Perekaman dibatalkan atau izin mikrofon/layar ditolak.')
     }
   }
 
   const handleUploadSubmit = () => {
     if (!selectedFile) return
-    void sendAudioToBackend(selectedFile, selectedFile.name)
+    void sendAudioToBackend({
+      blob: selectedFile,
+      filename: selectedFile.name,
+      endedAt: new Date().toISOString(),
+    })
   }
 
   const handleExpand = async (idx: number, pointText: string) => {
@@ -287,60 +438,97 @@ export default function App() {
     }
   }
 
+  const handleCopyTranscript = async () => {
+    if (!result) return
+    await navigator.clipboard.writeText(result.transcript_text)
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1800)
+  }
+
   return (
-    <main className="container">
-      <header className="header">
-        <div className="card-head">
-          <h1>AI Speech Summarizer</h1>
-          <span className="tag">
-            FastAPI: {backendStatus} | Supabase: {dbReady ? 'aktif' : 'belum ada key'}
-          </span>
+    <main className="page">
+      <header className="topbar">
+        <div>
+          <h1 className="brand-title">Speech Summarizer</h1>
+          <p className="brand-subtitle">Transkripsi bilingual &amp; notulen rapat terstruktur otomatis</p>
         </div>
-        <p>Rekam kuliah/meeting dengan Live Text atau upload audio, lalu rangkum otomatis via Whisper &amp; Gemini.</p>
+        <div className="status-group">
+          <span className="status-pill">
+            <span className={`dot ${backendStatus === 'online' ? 'online' : backendStatus === 'offline' ? 'offline' : ''}`} />
+            AI Engine: {backendStatus === 'online' ? 'Aktif' : backendStatus === 'offline' ? 'Offline' : 'Mengecek'}
+          </span>
+          <span className="status-pill">
+            <span className={`dot ${dbReady ? 'online' : ''}`} />
+            Database: {dbReady ? 'Terhubung' : 'Draft Lokal'}
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={theme === 'dark'}
+            aria-label="Toggle dark mode"
+            className={`theme-switch ${theme === 'dark' ? 'is-dark' : ''}`}
+            onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+          >
+            <span className="switch-icon">☀</span>
+            <span className="switch-icon">☾</span>
+            <span className="switch-thumb" />
+          </button>
+        </div>
       </header>
 
       <div className="input-grid">
         <section className="card">
           <div className="card-head">
-            <h2>1. Rekam Suara / Meeting</h2>
-            <div className="tags">
+            <div>
+              <span className="section-label">Perekam Langsung</span>
+              <h2>Rekam Rapat atau Kuliah</h2>
+            </div>
+            <div className="controls-row">
               <select
                 value={audioSource}
                 disabled={isRecording || loading}
                 onChange={(e) => setAudioSource(e.target.value as 'mic' | 'system_mic' | 'system')}
               >
-                <option value="mic">Mikrofon Saja</option>
-                <option value="system_mic">Zoom / Meet (Layar + Mic)</option>
-                <option value="system">Suara Layar / Laptop Saja</option>
+                <option value="mic">Mikrofon</option>
+                <option value="system_mic">Zoom / Meet + Mic</option>
+                <option value="system">Audio Layar Saja</option>
               </select>
               {audioSource !== 'system' && (
                 <select
                   value={liveLang}
-                  disabled={isRecording || loading}
-                  onChange={(e) => setLiveLang(e.target.value as 'id-ID' | 'en-US')}
+                  disabled={loading}
+                  onChange={(e) => {
+                    const nextLang = e.target.value as 'id-ID' | 'en-US'
+                    setLiveLang(nextLang)
+                    if (recognitionRef.current && isRecordingRef.current) {
+                      recognitionRef.current.lang = nextLang
+                      recognitionRef.current.stop()
+                    }
+                  }}
                 >
-                  <option value="id-ID">Live: Indonesia</option>
-                  <option value="en-US">Live: English</option>
+                  <option value="id-ID">Preview ID</option>
+                  <option value="en-US">Preview EN</option>
                 </select>
               )}
             </div>
           </div>
 
           {audioSource !== 'mic' && (
-            <p className="muted">
-              Tips: Untuk <strong>Google Meet</strong> pilih Tab browsernya; untuk aplikasi <strong>Zoom</strong> pilih <strong>Entire Screen</strong> lalu wajib centang <em>Also share system/tab audio</em>.
-            </p>
+            <div className="hint-box">
+              Pilih <strong>Tab Browser</strong> untuk Google Meet, atau <strong>Entire Screen</strong> untuk aplikasi Zoom lalu centang{' '}
+              <em>Also share system/tab audio</em>.
+            </div>
           )}
 
           <div className="live-box">
             {!liveSupported && audioSource !== 'system' && (
-              <p className="muted">Browser ini belum mendukung Live Preview (gunakan Chrome/Edge), namun suara tetap direkam untuk Whisper.</p>
+              <p className="muted">Gunakan Chrome atau Edge untuk Live Preview. Suara tetap direkam penuh untuk Whisper.</p>
             )}
             {audioSource === 'system' ? (
               <p className="muted">
                 {isRecording
-                  ? 'Merekam suara dari layar/laptop... Klik Stop selesai meeting agar Whisper mentranskripsi seluruh percakapan.'
-                  : 'Mode Suara Layar: seluruh audio yang keluar dari laptop akan direkam dan ditranskripsi Whisper saat selesai.'}
+                  ? 'Menangkap audio dari layar laptop... Tekan Selesai saat rapat berakhir.'
+                  : 'Seluruh suara dari layar/meeting akan direkam dan dirangkum otomatis saat selesai.'}
               </p>
             ) : liveFinal || liveInterim ? (
               <p>
@@ -349,67 +537,140 @@ export default function App() {
               </p>
             ) : (
               <p className="muted">
-                {isRecording ? 'Mendengarkan... silakan mulai berbicara.' : 'Teks live mikrofon akan muncul di sini saat merekam.'}
+                {isRecording ? 'Mendengarkan percakapan...' : 'Pratinjau teks langsung akan tampil di area ini saat merekam.'}
               </p>
             )}
           </div>
 
           {!isRecording ? (
             <button type="button" className="btn primary" disabled={loading} onClick={() => void startRecording()}>
-              Mulai Rekam
+              Mulai Rekam Sesi
             </button>
           ) : (
             <button type="button" className="btn danger" onClick={stopRecording}>
-              Stop &amp; Buat Ringkasan
+              <span className="dot pulse" />
+              Selesai &amp; Buat Notulen ({formatDuration(elapsedSec)})
             </button>
           )}
         </section>
 
         <section className="card">
-          <h2>2. Upload File Audio</h2>
-          <p className="muted">Mendukung .wav, .mp3, .m4a, atau .webm (campur Indo–Inggris otomatis).</p>
-          <input
-            type="file"
-            accept="audio/*"
-            disabled={isRecording || loading}
-            onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-          />
+          <div>
+            <span className="section-label">Berkas Rekaman</span>
+            <h2>Unggah File Audio</h2>
+          </div>
+
+          <label className="upload-drop">
+            <input
+              type="file"
+              accept="audio/*"
+              disabled={isRecording || loading}
+              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+            />
+            {selectedFile ? (
+              <>
+                <span className="upload-title">{selectedFile.name}</span>
+                <span className="upload-sub">{(selectedFile.size / (1024 * 1024)).toFixed(2)} MB — Klik untuk mengganti</span>
+              </>
+            ) : (
+              <>
+                <span className="upload-title">Pilih file audio dari perangkat</span>
+                <span className="upload-sub">Format .wav, .mp3, .m4a, .webm (Indo &amp; English)</span>
+              </>
+            )}
+          </label>
+
           <button
             type="button"
             className="btn primary"
             disabled={!selectedFile || isRecording || loading}
             onClick={handleUploadSubmit}
           >
-            Proses File Audio
+            Proses Rekaman
           </button>
         </section>
       </div>
 
-      {loading && <div className="banner">Memproses transkrip Whisper (GPU) &amp; menyusun ringkasan Gemini...</div>}
+      {loading && (
+        <div className="banner">
+          <div className="banner-left">
+            <span className="spinner" />
+            <span>Mentranskripsi rekaman dengan Whisper &amp; menyusun notulen rapat...</span>
+          </div>
+        </div>
+      )}
+
       {error && (
-        <div className="banner error card-head">
+        <div className="banner error">
           <span>{error}</span>
           {lastAudio && !loading && (
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => void sendAudioToBackend(lastAudio.blob, lastAudio.filename)}
-            >
-              Kirim Ulang Rekaman
-            </button>
+            <div className="controls-row">
+              <button type="button" className="btn small" onClick={() => void sendAudioToBackend(lastAudio)}>
+                Kirim Ulang
+              </button>
+              <button type="button" className="btn small" onClick={downloadBackup}>
+                Unduh Cadangan (.webm)
+              </button>
+            </div>
           )}
         </div>
       )}
 
       {result && (
         <section className="result-section">
+          <div className="card save-bar">
+            {!result.db_saved ? (
+              <>
+                <div className="card-head">
+                  <div>
+                    <span className="section-label">Konfirmasi Penyimpanan</span>
+                    <h2>Simpan notulen rapat ini?</h2>
+                  </div>
+                  <span className="tag">Draft Belum Tersimpan</span>
+                </div>
+                <div className="save-controls">
+                  <input
+                    type="text"
+                    className="title-input"
+                    placeholder="Beri judul rapat atau mata kuliah..."
+                    value={meetingTitle}
+                    onChange={(e) => setMeetingTitle(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={saving}
+                    onClick={() => void handleSaveRecording()}
+                  >
+                    {saving ? 'Menyimpan...' : 'Simpan Notulen'}
+                  </button>
+                  <button type="button" className="btn" disabled={saving} onClick={handleDiscardRecording}>
+                    Buang Draft
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="card-head">
+                <div>
+                  <span className="section-label">Arsip Notulen</span>
+                  <h2>{result.title}</h2>
+                </div>
+                <span className="tag saved">Tersimpan di Database</span>
+              </div>
+            )}
+          </div>
+
           <div className="card">
-            <div className="card-head">
-              <h2>Ringkasan</h2>
-              <span className="meta">
-                Bahasa: {result.language ?? '-'} | Durasi: {result.duration_seconds ?? 0}s |{' '}
-                {result.db_saved ? 'Tersimpan di Supabase' : 'Belum tersimpan ke DB (cek SUPABASE_KEY)'}
-              </span>
+            <div className="meta-strip">
+              <span className="meta-chip">{formatDateOnly(result.started_at ?? result.ended_at)}</span>
+              <span className="meta-chip">Waktu: {formatTimeRange(result.started_at, result.ended_at)}</span>
+              <span className="meta-chip">Durasi: {formatDuration(Math.round(result.duration_seconds ?? 0))}</span>
+              <span className="meta-chip">Bahasa: {(result.language ?? '-').toUpperCase()}</span>
+            </div>
+
+            <div>
+              <span className="section-label">Ringkasan Eksekutif</span>
+              <h2>Intisari Pembahasan</h2>
             </div>
             <p className="prose">{result.summary}</p>
 
@@ -425,12 +686,18 @@ export default function App() {
           </div>
 
           <div className="card">
-            <h2>Poin Penting (Klik Perdalam untuk Detail)</h2>
+            <div>
+              <span className="section-label">Butir Keputusan &amp; Materi</span>
+              <h2>Poin Penting</h2>
+            </div>
             <ul className="points-list">
               {result.key_points.map((pt, idx) => (
-                <li key={idx}>
+                <li key={idx} className="point-card">
                   <div className="point-row">
-                    <span>{pt}</span>
+                    <div className="point-text-wrap">
+                      <span className="point-num">{String(idx + 1).padStart(2, '0')}</span>
+                      <span>{pt}</span>
+                    </div>
                     {!expanded[idx] && (
                       <button
                         type="button"
@@ -450,7 +717,10 @@ export default function App() {
 
           {result.key_concepts.length > 0 && (
             <div className="card">
-              <h2>Konsep &amp; Istilah Penting</h2>
+              <div>
+                <span className="section-label">Glosarium Konteks</span>
+                <h2>Konsep &amp; Istilah Penting</h2>
+              </div>
               <div className="concepts-grid">
                 {result.key_concepts.map((c, idx) => (
                   <div key={idx} className="concept-item">
@@ -463,15 +733,26 @@ export default function App() {
           )}
 
           <div className="card">
-            <h2>Transkrip Final (Whisper)</h2>
-            <p className="prose transcript">{result.transcript_text}</p>
+            <div className="card-head">
+              <div>
+                <span className="section-label">Rekaman Teks Utuh</span>
+                <h2>Transkrip Lengkap</h2>
+              </div>
+              <button type="button" className="btn small" onClick={() => void handleCopyTranscript()}>
+                {copied ? 'Tersalin' : 'Salin Transkrip'}
+              </button>
+            </div>
+            <p className="transcript">{result.transcript_text}</p>
           </div>
         </section>
       )}
 
       {history.length > 0 && (
-        <section className="card history-card">
-          <h2>Riwayat Rekaman (Supabase)</h2>
+        <section className="card">
+          <div>
+            <span className="section-label">Riwayat Database</span>
+            <h2>Notulen Tersimpan</h2>
+          </div>
           <div className="history-list">
             {history.map((item) => (
               <button
@@ -480,11 +761,14 @@ export default function App() {
                 className="history-item"
                 onClick={() => {
                   setResult({ ...item, db_saved: true })
+                  setMeetingTitle(item.title)
                   setExpanded({})
                 }}
               >
                 <strong>{item.title}</strong>
-                <span>{item.created_at ? new Date(item.created_at).toLocaleString('id-ID') : ''}</span>
+                <span>
+                  {formatDateOnly(item.started_at ?? item.created_at)} · {formatTimeRange(item.started_at, item.ended_at)}
+                </span>
               </button>
             ))}
           </div>
