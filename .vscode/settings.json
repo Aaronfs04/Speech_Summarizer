@@ -1,0 +1,6 @@
+{
+  "python-envs.defaultEnvManager": "ms-python.python:conda",
+  "python-envs.defaultPackageManager": "ms-python.python:conda",
+  "python.condaPath": "C:\\Users\\Lenovo\\anaconda3\\Scripts\\conda.exe",
+  "python.defaultInterpreterPath": "C:\\Users\\Lenovo\\anaconda3\\envs\\stt-project\\python.exe"
+}
