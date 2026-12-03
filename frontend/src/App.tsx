@@ -76,7 +76,6 @@ function formatDuration(sec: number): string {
 function formatDateOnly(iso?: string | null): string {
   if (!iso) return '-'
   return new Date(iso).toLocaleDateString('id-ID', {
-    weekday: 'short',
     day: 'numeric',
     month: 'short',
     year: 'numeric',
@@ -84,8 +83,9 @@ function formatDateOnly(iso?: string | null): string {
 }
 
 function formatTimeRange(startedAt?: string | null, endedAt?: string | null): string {
-  const startStr = startedAt ? new Date(startedAt).toLocaleTimeString('id-ID') : '-'
-  const endStr = endedAt ? new Date(endedAt).toLocaleTimeString('id-ID') : '-'
+  const opts: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' }
+  const startStr = startedAt ? new Date(startedAt).toLocaleTimeString('id-ID', opts) : '-'
+  const endStr = endedAt ? new Date(endedAt).toLocaleTimeString('id-ID', opts) : '-'
   return `${startStr} – ${endStr}`
 }
 
@@ -102,22 +102,23 @@ export default function App() {
   const [liveSupported, setLiveSupported] = useState(true)
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [isDragging, setIsDragging] = useState(false)
   const [lastAudio, setLastAudio] = useState<LastAudioPayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<RecordingResult | null>(null)
+  const [activeTab, setActiveTab] = useState<'summary' | 'concepts' | 'transcript'>('summary')
   const [meetingTitle, setMeetingTitle] = useState('')
   const [history, setHistory] = useState<RecordingResult[]>([])
-  const [backendStatus, setBackendStatus] = useState<'checking' | 'online' | 'offline'>('checking')
-  const [dbReady, setDbReady] = useState(false)
   const [expanded, setExpanded] = useState<Record<number, string>>({})
   const [expandingIdx, setExpandingIdx] = useState<number | null>(null)
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null)
   const wakeLockRef = useRef<WakeLockSentinel | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const isRecordingRef = useRef(false)
   const startedAtRef = useRef<string>('')
   const chunksRef = useRef<Blob[]>([])
@@ -160,17 +161,6 @@ export default function App() {
 
   useEffect(() => {
     let active = true
-    fetch(`${API_BASE}/`)
-      .then((res) => (res.ok ? res.json() : Promise.reject()))
-      .then((info: { db_configured?: boolean }) => {
-        if (active) {
-          setBackendStatus('online')
-          setDbReady(Boolean(info.db_configured))
-        }
-      })
-      .catch(() => {
-        if (active) setBackendStatus('offline')
-      })
     fetch(`${API_BASE}/recordings`)
       .then((res) => (res.ok ? res.json() : []))
       .then((data: RecordingResult[]) => {
@@ -181,6 +171,14 @@ export default function App() {
       active = false
     }
   }, [])
+
+  const switchLiveLanguage = (nextLang: 'id-ID' | 'en-US') => {
+    setLiveLang(nextLang)
+    if (recognitionRef.current && isRecordingRef.current) {
+      recognitionRef.current.lang = nextLang
+      recognitionRef.current.stop()
+    }
+  }
 
   const downloadBackup = () => {
     if (!lastAudio) return
@@ -211,9 +209,10 @@ export default function App() {
       if (!res.ok) throw new Error(data.detail || 'Gagal memproses audio.')
       const draft = data as RecordingResult
       setResult(draft)
+      setActiveTab('summary')
       setMeetingTitle(draft.title.replace(/\.[^.]+$/, ''))
+      setSelectedFile(null)
       setLastAudio(null)
-      setBackendStatus('online')
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       setError(
@@ -251,7 +250,6 @@ export default function App() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Gagal menyimpan notulen.')
       setResult(data as RecordingResult)
-      setDbReady(true)
       void loadHistory()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan notulen ke Supabase.')
@@ -445,160 +443,241 @@ export default function App() {
     window.setTimeout(() => setCopied(false), 1800)
   }
 
+  const showLivePanel = isRecording || Boolean(liveFinal) || Boolean(liveInterim)
+
   return (
     <main className="page">
       <header className="topbar">
-        <div>
-          <h1 className="brand-title">Speech Summarizer</h1>
-          <p className="brand-subtitle">Transkripsi bilingual &amp; notulen rapat terstruktur otomatis</p>
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="9" y="2" width="6" height="12" rx="3" />
+              <path d="M5 10a7 7 0 0 0 14 0" />
+              <line x1="12" y1="17" x2="12" y2="21" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="brand-title">Speech Summarizer</h1>
+            <p className="brand-subtitle">Notulen rapat &amp; kuliah otomatis</p>
+          </div>
         </div>
-        <div className="status-group">
-          <span className="status-pill">
-            <span className={`dot ${backendStatus === 'online' ? 'online' : backendStatus === 'offline' ? 'offline' : ''}`} />
-            AI Engine: {backendStatus === 'online' ? 'Aktif' : backendStatus === 'offline' ? 'Offline' : 'Mengecek'}
-          </span>
-          <span className="status-pill">
-            <span className={`dot ${dbReady ? 'online' : ''}`} />
-            Database: {dbReady ? 'Terhubung' : 'Draft Lokal'}
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={theme === 'dark'}
-            aria-label="Toggle dark mode"
-            className={`theme-switch ${theme === 'dark' ? 'is-dark' : ''}`}
-            onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-          >
-            <span className="switch-icon">☀</span>
-            <span className="switch-icon">☾</span>
-            <span className="switch-thumb" />
-          </button>
-        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={theme === 'dark'}
+          aria-label="Toggle dark mode"
+          className={`theme-switch ${theme === 'dark' ? 'is-dark' : ''}`}
+          onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+        >
+          <span className="switch-icon">☀</span>
+          <span className="switch-icon">☾</span>
+          <span className="switch-thumb" />
+        </button>
       </header>
 
-      <div className="input-grid">
-        <section className="card">
-          <div className="card-head">
-            <div>
-              <span className="section-label">Perekam Langsung</span>
-              <h2>Rekam Rapat atau Kuliah</h2>
-            </div>
-            <div className="controls-row">
-              <select
-                value={audioSource}
+      <section className={`studio-stage ${result || showLivePanel ? 'compact' : ''}`}>
+        <div className="studio-toolbar">
+          <div className="segmented" role="group" aria-label="Sumber audio">
+            {(
+              [
+                ['mic', 'Mikrofon'],
+                ['system_mic', 'Zoom / Meet'],
+                ['system', 'Audio Layar'],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
                 disabled={isRecording || loading}
-                onChange={(e) => setAudioSource(e.target.value as 'mic' | 'system_mic' | 'system')}
+                className={`seg-btn ${audioSource === val ? 'active' : ''}`}
+                onClick={() => setAudioSource(val)}
               >
-                <option value="mic">Mikrofon</option>
-                <option value="system_mic">Zoom / Meet + Mic</option>
-                <option value="system">Audio Layar Saja</option>
-              </select>
-              {audioSource !== 'system' && (
-                <select
-                  value={liveLang}
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {audioSource !== 'system' && (
+            <div className="segmented" role="group" aria-label="Bahasa live preview">
+              {(
+                [
+                  ['id-ID', 'ID'],
+                  ['en-US', 'EN'],
+                ] as const
+              ).map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
                   disabled={loading}
-                  onChange={(e) => {
-                    const nextLang = e.target.value as 'id-ID' | 'en-US'
-                    setLiveLang(nextLang)
-                    if (recognitionRef.current && isRecordingRef.current) {
-                      recognitionRef.current.lang = nextLang
-                      recognitionRef.current.stop()
-                    }
-                  }}
+                  className={`seg-btn ${liveLang === code ? 'active' : ''}`}
+                  onClick={() => switchLiveLanguage(code)}
                 >
-                  <option value="id-ID">Preview ID</option>
-                  <option value="en-US">Preview EN</option>
-                </select>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="studio-center">
+          <div className="orb-wrapper">
+            {isRecording && <span className="orb-ripple" />}
+            <button
+              type="button"
+              className={`mic-orb ${isRecording ? 'recording' : ''}`}
+              disabled={loading}
+              aria-label={isRecording ? 'Hentikan rekaman' : 'Mulai merekam'}
+              onClick={() => {
+                if (isRecording) stopRecording()
+                else void startRecording()
+              }}
+            >
+              {isRecording ? (
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="6" y="6" width="12" height="12" rx="2.5" />
+                </svg>
+              ) : (
+                <svg
+                  width="26"
+                  height="26"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="9" y="2" width="6" height="12" rx="3" />
+                  <path d="M5 10a7 7 0 0 0 14 0" />
+                  <line x1="12" y1="17" x2="12" y2="21" />
+                  <line x1="8" y1="21" x2="16" y2="21" />
+                </svg>
+              )}
+            </button>
+          </div>
+
+          {isRecording ? (
+            <div className="stage-status">
+              <div className="timer-readout">
+                <span className="dot pulse" />
+                {formatDuration(elapsedSec)}
+              </div>
+              <p className="muted">Klik tombol merah di atas saat rapat selesai untuk menyusun notulen</p>
+            </div>
+          ) : loading ? (
+            <div className="inline-loader">
+              <span className="spinner" />
+              <span>Memproses transkrip Whisper &amp; menyusun notulen rapat...</span>
+            </div>
+          ) : (
+            <div className="stage-status">
+              <p className="stage-prompt">Ketuk mikrofon untuk mulai merekam</p>
+              <p className="muted">
+                {audioSource === 'mic'
+                  ? 'Mendukung pencampuran Bahasa Indonesia & English secara otomatis'
+                  : 'Pilih Tab Browser (Meet) atau Entire Screen (Zoom) lalu centang "Also share system/tab audio"'}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {showLivePanel ? (
+          <div className="live-panel">
+            <div className="panel-head">
+              <span className="section-label">Live Transcript</span>
+              {isRecording && <span className="live-badge">Merekam</span>}
+            </div>
+            <div className="live-scroll">
+              {!liveSupported && audioSource !== 'system' && (
+                <p className="muted">Gunakan Chrome/Edge untuk pratinjau langsung. Audio tetap direkam penuh untuk Whisper.</p>
+              )}
+              {audioSource === 'system' ? (
+                <p className="muted">
+                  Menangkap seluruh audio dari layar laptop... Transkrip lengkap akan diproses oleh Whisper setelah rekaman dihentikan.
+                </p>
+              ) : liveFinal || liveInterim ? (
+                <p>
+                  <span>{liveFinal}</span>
+                  <span className="interim">{liveInterim}</span>
+                </p>
+              ) : (
+                <p className="muted">Silakan mulai berbicara, teks langsung akan tampil di sini...</p>
               )}
             </div>
           </div>
+        ) : (
+          !loading && (
+            <div className="upload-block">
+              <div className="stage-divider">
+                <span>atau unggah berkas</span>
+              </div>
 
-          {audioSource !== 'mic' && (
-            <div className="hint-box">
-              Pilih <strong>Tab Browser</strong> untuk Google Meet, atau <strong>Entire Screen</strong> untuk aplikasi Zoom lalu centang{' '}
-              <em>Also share system/tab audio</em>.
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="audio/*"
+                hidden
+                onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+              />
+
+              {!selectedFile ? (
+                <button
+                  type="button"
+                  className={`dropzone-card ${isDragging ? 'dragging' : ''}`}
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    setIsDragging(true)
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    setIsDragging(false)
+                    const dropped = e.dataTransfer.files?.[0]
+                    if (dropped) setSelectedFile(dropped)
+                  }}
+                >
+                  <span className="dropzone-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                  </span>
+                  <span className="dropzone-body">
+                    <span className="dropzone-title">Tarik berkas audio ke sini, atau klik untuk memilih</span>
+                    <span className="dropzone-formats">Mendukung WAV · MP3 · M4A · WEBM</span>
+                  </span>
+                </button>
+              ) : (
+                <div className="selected-file-card">
+                  <span className="dropzone-icon active" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 18V5l12-2v13" />
+                      <circle cx="6" cy="18" r="3" />
+                      <circle cx="18" cy="16" r="3" />
+                    </svg>
+                  </span>
+                  <div className="selected-file-info">
+                    <span className="file-name">{selectedFile.name}</span>
+                    <span className="dropzone-formats">{(selectedFile.size / (1024 * 1024)).toFixed(2)} MB · Siap diproses</span>
+                  </div>
+                  <div className="controls-row">
+                    <button type="button" className="btn primary small" onClick={handleUploadSubmit}>
+                      Buat Notulen
+                    </button>
+                    <button type="button" className="btn small" aria-label="Batalkan berkas" onClick={() => setSelectedFile(null)}>
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
-
-          <div className="live-box">
-            {!liveSupported && audioSource !== 'system' && (
-              <p className="muted">Gunakan Chrome atau Edge untuk Live Preview. Suara tetap direkam penuh untuk Whisper.</p>
-            )}
-            {audioSource === 'system' ? (
-              <p className="muted">
-                {isRecording
-                  ? 'Menangkap audio dari layar laptop... Tekan Selesai saat rapat berakhir.'
-                  : 'Seluruh suara dari layar/meeting akan direkam dan dirangkum otomatis saat selesai.'}
-              </p>
-            ) : liveFinal || liveInterim ? (
-              <p>
-                <span>{liveFinal}</span>
-                <span className="interim">{liveInterim}</span>
-              </p>
-            ) : (
-              <p className="muted">
-                {isRecording ? 'Mendengarkan percakapan...' : 'Pratinjau teks langsung akan tampil di area ini saat merekam.'}
-              </p>
-            )}
-          </div>
-
-          {!isRecording ? (
-            <button type="button" className="btn primary" disabled={loading} onClick={() => void startRecording()}>
-              Mulai Rekam Sesi
-            </button>
-          ) : (
-            <button type="button" className="btn danger" onClick={stopRecording}>
-              <span className="dot pulse" />
-              Selesai &amp; Buat Notulen ({formatDuration(elapsedSec)})
-            </button>
-          )}
-        </section>
-
-        <section className="card">
-          <div>
-            <span className="section-label">Berkas Rekaman</span>
-            <h2>Unggah File Audio</h2>
-          </div>
-
-          <label className="upload-drop">
-            <input
-              type="file"
-              accept="audio/*"
-              disabled={isRecording || loading}
-              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-            />
-            {selectedFile ? (
-              <>
-                <span className="upload-title">{selectedFile.name}</span>
-                <span className="upload-sub">{(selectedFile.size / (1024 * 1024)).toFixed(2)} MB — Klik untuk mengganti</span>
-              </>
-            ) : (
-              <>
-                <span className="upload-title">Pilih file audio dari perangkat</span>
-                <span className="upload-sub">Format .wav, .mp3, .m4a, .webm (Indo &amp; English)</span>
-              </>
-            )}
-          </label>
-
-          <button
-            type="button"
-            className="btn primary"
-            disabled={!selectedFile || isRecording || loading}
-            onClick={handleUploadSubmit}
-          >
-            Proses Rekaman
-          </button>
-        </section>
-      </div>
-
-      {loading && (
-        <div className="banner">
-          <div className="banner-left">
-            <span className="spinner" />
-            <span>Mentranskripsi rekaman dengan Whisper &amp; menyusun notulen rapat...</span>
-          </div>
-        </div>
-      )}
+          )
+        )}
+      </section>
 
       {error && (
         <div className="banner error">
@@ -617,25 +696,18 @@ export default function App() {
       )}
 
       {result && (
-        <section className="result-section">
-          <div className="card save-bar">
+        <section className="card doc-card">
+          <div className="doc-header">
             {!result.db_saved ? (
-              <>
-                <div className="card-head">
-                  <div>
-                    <span className="section-label">Konfirmasi Penyimpanan</span>
-                    <h2>Simpan notulen rapat ini?</h2>
-                  </div>
-                  <span className="tag">Draft Belum Tersimpan</span>
-                </div>
-                <div className="save-controls">
-                  <input
-                    type="text"
-                    className="title-input"
-                    placeholder="Beri judul rapat atau mata kuliah..."
-                    value={meetingTitle}
-                    onChange={(e) => setMeetingTitle(e.target.value)}
-                  />
+              <div className="save-row">
+                <input
+                  type="text"
+                  className="title-input"
+                  placeholder="Beri judul rapat atau mata kuliah..."
+                  value={meetingTitle}
+                  onChange={(e) => setMeetingTitle(e.target.value)}
+                />
+                <div className="controls-row">
                   <button
                     type="button"
                     className="btn primary"
@@ -645,114 +717,147 @@ export default function App() {
                     {saving ? 'Menyimpan...' : 'Simpan Notulen'}
                   </button>
                   <button type="button" className="btn" disabled={saving} onClick={handleDiscardRecording}>
-                    Buang Draft
+                    Buang
                   </button>
                 </div>
-              </>
+              </div>
             ) : (
-              <div className="card-head">
+              <div className="panel-head">
                 <div>
                   <span className="section-label">Arsip Notulen</span>
-                  <h2>{result.title}</h2>
+                  <h2 className="doc-title">{result.title}</h2>
                 </div>
-                <span className="tag saved">Tersimpan di Database</span>
+                <span className="tag saved">Tersimpan</span>
               </div>
             )}
           </div>
 
-          <div className="card">
-            <div className="meta-strip">
-              <span className="meta-chip">{formatDateOnly(result.started_at ?? result.ended_at)}</span>
-              <span className="meta-chip">Waktu: {formatTimeRange(result.started_at, result.ended_at)}</span>
-              <span className="meta-chip">Durasi: {formatDuration(Math.round(result.duration_seconds ?? 0))}</span>
-              <span className="meta-chip">Bahasa: {(result.language ?? '-').toUpperCase()}</span>
+          <div className="stats-grid">
+            <div className="stat-cell">
+              <span className="stat-label">Tanggal</span>
+              <strong className="stat-value">{formatDateOnly(result.started_at ?? result.ended_at)}</strong>
             </div>
-
-            <div>
-              <span className="section-label">Ringkasan Eksekutif</span>
-              <h2>Intisari Pembahasan</h2>
+            <div className="stat-cell">
+              <span className="stat-label">Waktu</span>
+              <strong className="stat-value">{formatTimeRange(result.started_at, result.ended_at)}</strong>
             </div>
-            <p className="prose">{result.summary}</p>
+            <div className="stat-cell">
+              <span className="stat-label">Durasi</span>
+              <strong className="stat-value">{formatDuration(Math.round(result.duration_seconds ?? 0))}</strong>
+            </div>
+            <div className="stat-cell">
+              <span className="stat-label">Bahasa</span>
+              <strong className="stat-value">{(result.language ?? '-').toUpperCase()}</strong>
+            </div>
+          </div>
 
-            {result.keywords.length > 0 && (
-              <div className="tags">
-                {result.keywords.map((kw, i) => (
-                  <span key={i} className="tag">
-                    {kw}
-                  </span>
-                ))}
-              </div>
+          <div className="doc-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'summary'}
+              className={`tab-btn ${activeTab === 'summary' ? 'active' : ''}`}
+              onClick={() => setActiveTab('summary')}
+            >
+              Ringkasan &amp; Poin ({result.key_points.length})
+            </button>
+            {result.key_concepts.length > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'concepts'}
+                className={`tab-btn ${activeTab === 'concepts' ? 'active' : ''}`}
+                onClick={() => setActiveTab('concepts')}
+              >
+                Konsep Penting ({result.key_concepts.length})
+              </button>
             )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'transcript'}
+              className={`tab-btn ${activeTab === 'transcript' ? 'active' : ''}`}
+              onClick={() => setActiveTab('transcript')}
+            >
+              Transkrip Lengkap
+            </button>
           </div>
 
-          <div className="card">
-            <div>
-              <span className="section-label">Butir Keputusan &amp; Materi</span>
-              <h2>Poin Penting</h2>
-            </div>
-            <ul className="points-list">
-              {result.key_points.map((pt, idx) => (
-                <li key={idx} className="point-card">
-                  <div className="point-row">
-                    <div className="point-text-wrap">
-                      <span className="point-num">{String(idx + 1).padStart(2, '0')}</span>
-                      <span>{pt}</span>
-                    </div>
-                    {!expanded[idx] && (
-                      <button
-                        type="button"
-                        className="btn small"
-                        disabled={expandingIdx === idx}
-                        onClick={() => void handleExpand(idx, pt)}
-                      >
-                        {expandingIdx === idx ? 'Memuat...' : 'Perdalam'}
-                      </button>
-                    )}
+          {activeTab === 'summary' && (
+            <div className="doc-body">
+              <div className="doc-block">
+                <span className="section-label">Ringkasan Eksekutif</span>
+                <p className="prose">{result.summary}</p>
+                {result.keywords.length > 0 && (
+                  <div className="tags">
+                    {result.keywords.map((kw, i) => (
+                      <span key={i} className="tag">
+                        {kw}
+                      </span>
+                    ))}
                   </div>
-                  {expanded[idx] && <div className="expanded-box">{expanded[idx]}</div>}
-                </li>
-              ))}
-            </ul>
-          </div>
+                )}
+              </div>
 
-          {result.key_concepts.length > 0 && (
-            <div className="card">
-              <div>
-                <span className="section-label">Glosarium Konteks</span>
-                <h2>Konsep &amp; Istilah Penting</h2>
-              </div>
-              <div className="concepts-grid">
-                {result.key_concepts.map((c, idx) => (
-                  <div key={idx} className="concept-item">
-                    <strong>{c.concept}</strong>
-                    <p>{c.explanation}</p>
-                  </div>
-                ))}
-              </div>
+              {result.key_points.length > 0 && (
+                <div className="doc-block">
+                  <span className="section-label">Butir Pembahasan Utama</span>
+                  <ul className="points-list">
+                    {result.key_points.map((pt, idx) => (
+                      <li key={idx} className="point-card">
+                        <div className="point-row">
+                          <div className="point-text-wrap">
+                            <span className="point-num">{String(idx + 1).padStart(2, '0')}</span>
+                            <span>{pt}</span>
+                          </div>
+                          {!expanded[idx] && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              disabled={expandingIdx === idx}
+                              onClick={() => void handleExpand(idx, pt)}
+                            >
+                              {expandingIdx === idx ? 'Memuat...' : 'Perdalam'}
+                            </button>
+                          )}
+                        </div>
+                        {expanded[idx] && <div className="expanded-box">{expanded[idx]}</div>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
 
-          <div className="card">
-            <div className="card-head">
-              <div>
-                <span className="section-label">Rekaman Teks Utuh</span>
-                <h2>Transkrip Lengkap</h2>
-              </div>
-              <button type="button" className="btn small" onClick={() => void handleCopyTranscript()}>
-                {copied ? 'Tersalin' : 'Salin Transkrip'}
-              </button>
+          {activeTab === 'concepts' && (
+            <div className="concepts-grid">
+              {result.key_concepts.map((c, idx) => (
+                <div key={idx} className="concept-item">
+                  <strong>{c.concept}</strong>
+                  <p>{c.explanation}</p>
+                </div>
+              ))}
             </div>
-            <p className="transcript">{result.transcript_text}</p>
-          </div>
+          )}
+
+          {activeTab === 'transcript' && (
+            <div className="doc-block">
+              <div className="panel-head">
+                <span className="section-label">Hasil Audio-to-Text Whisper</span>
+                <button type="button" className="btn small" onClick={() => void handleCopyTranscript()}>
+                  {copied ? 'Tersalin' : 'Salin Teks'}
+                </button>
+              </div>
+              <div className="transcript">{result.transcript_text}</div>
+            </div>
+          )}
         </section>
       )}
 
       {history.length > 0 && (
         <section className="card">
-          <div>
-            <span className="section-label">Riwayat Database</span>
-            <h2>Notulen Tersimpan</h2>
-          </div>
+          <span className="section-label">Riwayat Tersimpan</span>
           <div className="history-list">
             {history.map((item) => (
               <button
@@ -761,6 +866,7 @@ export default function App() {
                 className="history-item"
                 onClick={() => {
                   setResult({ ...item, db_saved: true })
+                  setActiveTab('summary')
                   setMeetingTitle(item.title)
                   setExpanded({})
                 }}
